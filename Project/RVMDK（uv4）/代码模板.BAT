@@ -10,5 +10,5 @@ SET CPU_CLOCK=0x00B71B00
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_gpio.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_rcc.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\main.__i"
-"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\xiaolouying.lnp"
-"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\xiaolouying.axf" --i32combined --output "..\..\Output\xiaolouying.hex"
+"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\zhonglouying.lnp"
+"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\zhonglouying.axf" --i32combined --output "..\..\Output\zhonglouying.hex"
