@@ -10,5 +10,5 @@ SET CPU_CLOCK=0x00B71B00
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_gpio.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_rcc.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\main.__i"
-"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\LOU.lnp"
-"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\LOU.axf" --i32combined --output "..\..\Output\LOU.hex"
+"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\YING22222.lnp"
+"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\YING22222.axf" --i32combined --output "..\..\Output\YING22222.hex"
