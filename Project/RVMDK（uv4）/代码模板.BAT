@@ -1,4 +1,7 @@
 SET PATH=D:\ARM\ARMCC\Bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\Git\cmd;C:\Users\Â¦Ó±\AppData\Local\Microsoft\WindowsApps;D:\Microsoft VS Code\bin;D:\Microsoft VS Code\bin\copilot-shim
+SET ARMCC5_ASMOPT=--diag_suppress=9931
+SET ARMCC5_CCOPT=--diag_suppress=9931
+SET ARMCC5_LINKOPT=--diag_suppress=9931
 SET CPU_TYPE=STM32F103ZE
 SET CPU_VENDOR=STMicroelectronics
 SET UV2_TARGET=´úÂëÄ£°å
@@ -10,5 +13,5 @@ SET CPU_CLOCK=0x00B71B00
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_gpio.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\stm32f10x_rcc.__i"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\main.__i"
-"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\YING22222.lnp"
-"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\YING22222.axf" --i32combined --output "..\..\Output\YING22222.hex"
+"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\YING111.lnp"
+"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\YING111.axf" --i32combined --output "..\..\Output\YING111.hex"
