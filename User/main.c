@@ -878,9 +878,12 @@ static void Task_KEY(void *arg)
                 }
                 EXTI->PR=EXTI0_LINE; EXTI->IMR|=EXTI0_LINE;
             } else if (ev == 2u) {
-                /* K2 = 切换 Smart Band 3 页（与触屏换页共用同一页号，循环 +1） */
+                /* K2 = 切换 Smart Band 3 页（与触屏换页共用同一页号，循环 +1）
+                 *      同时翻转七彩灯开关：按一次开灯/换页，再按一次关灯/换页 */
                 if ((GPIOC->IDR & KEY2_PIN)!=0UL) {
                     g_oledMode = (uint8_t)((g_oledMode + 1u) % 3u);
+                    g_ledRun   = (g_ledRun != 0u) ? 0u : 1u;
+                    if (g_ledRun == 0u) { set_rgb(0u, 0u, 0u); }
                 }
                 EXTI->PR=EXTI13_LINE; EXTI->IMR|=EXTI13_LINE;
             }
@@ -953,11 +956,29 @@ static uint16_t tp_read_adc(uint8_t cmd)
 
 static void touch_init(void)
 {
-    /* 【验证步骤7】只把 PE4(PENIRQ) 配成上拉输入，其余触摸脚保持复位默认输入。
-       不再碰 PD13/PE0/PE2/PE3，排除对 FSMC/背光的任何 GPIO 干扰。 */
-    GPIOE->CRL &= ~(0xFUL<<16);
-    GPIOE->CRL |=  (0x8UL<<16);
-    GPIOE->BSRR = (1UL<<4);            /* PE4 上拉 */
+    /* 【触屏换页】XPT2046 软件 SPI 四脚 + PENIRQ 精确按位配置。
+       只动 GPIOE->CRL 的 PE0/PE2/PE3/PE4 (bit0-19) 和 GPIOD->CRH 的 PD13(bit20-23)，
+       完全不碰 PE7/PE8-15 (FSMC 数据线) 与 PD0/1/4/5/7/8-11/12/14/15 (FSMC/背光)，
+       所以不会破坏 LCD 显示。GPIOD 时钟已由 lcd_init() 打开。 */
+    GPIOE->CRL &= ~((0xFUL<<0)|(0xFUL<<8)|(0xFUL<<12)|(0xFUL<<16));
+    GPIOE->CRL |=  ((0x3UL<<0)|(0x3UL<<8)|(0x8UL<<12)|(0x8UL<<16));
+    /* PE0=CLK 推挽, PE2=MOSI 推挽, PE3=MISO 上拉输入, PE4=PENIRQ 上拉输入 */
+    GPIOE->BSRR = (1UL<<4);
+    GPIOD->CRH &= ~(0xFUL<<20);
+    GPIOD->CRH |=  (0x3UL<<20);        /* PD13 = TP_CS 通用推挽 */
+    GPIOD->BSRR = (1UL<<13);           /* CS 空闲高 */
+}
+
+/* 【触屏换页】按下判定双保险：PENIRQ 低，或 XPT2046 X 坐标落在有效区间。
+   即使 PENIRQ 引脚没接好/接触不良，也能靠读坐标判断按下；
+   无按下时 ADC 值接近 0 或 0xFFF，落在 200~4000 之外。 */
+static uint8_t tp_pressed(void)
+{
+    uint16_t x;
+    if (TP_PRESSED()) { return 1u; }
+    x = tp_read_adc(0xD0u);
+    if ((x > 200u) && (x < 4000u)) { return 1u; }
+    return 0u;
 }
 
 /* 返回 1 = 检测到一次按下（靠 PENIRQ 硬件信号，不依赖坐标/校准/ADC），并等松手防连切 */
@@ -968,6 +989,149 @@ static uint8_t touch_tap(void)
     guard=0UL;
     while (TP_PRESSED() && guard<200000UL) { guard++; }
     return 1u;
+}
+
+
+/* ============ MPU6050 软件 I2C + 计步（PB6=SCL, PB7=SDA）============
+ * 目标：只有实际晃动时 g_steps 才 +1，静止时绝不增加。
+ * 算法：50Hz 读三轴加速度，合量 |ax|+|ay|+|az| 与缓慢跟随的基线比较；
+ *       差值超阈值 + 距上步 >250ms + 必须先回落到低阈值重新武装，才记一步。
+ *       静止时基线收敛到当前姿态 -> 差值≈0 -> 不触发；温度漂移/放置角度也被吸收。
+ * 阈值调整：STEP_THR 调大=更不灵敏，调小=更灵敏；STEP_MIN_MS 防一次晃动连计。 */
+#define MPU_SCL_H()   (GPIOB->BSRR = (1UL<<6))
+#define MPU_SCL_L()   (GPIOB->BRR  = (1UL<<6))
+#define MPU_SDA_H()   (GPIOB->BSRR = (1UL<<7))   /* 开漏：写 1 = 释放总线，靠上拉变高 */
+#define MPU_SDA_L()   (GPIOB->BRR  = (1UL<<7))
+#define MPU_SDA_GET() ((GPIOB->IDR & (1UL<<7)) != 0UL)
+#define MPU_ADDR      0xD0u        /* 0x68<<1, AD0=GND */
+#define STEP_THR      3500L        /* 晃动判定阈值(LSB)，越大越不灵敏 */
+#define STEP_REARM    1800L        /* 差值回落到该值以下才允许下一步 */
+#define STEP_MIN_MS   250u        /* 两步最小间隔(ms) */
+
+static volatile uint8_t g_mpuOk;   /* 1=MPU6050 在线(WHO_AM_I=0x68) */
+
+static void i2c_d(void) { dht_delay_cycles(360UL); }   /* ~5us @72MHz，约 100kHz */
+
+static void i2c_start(void)
+{
+    MPU_SDA_H(); MPU_SCL_H(); i2c_d();
+    MPU_SDA_L(); i2c_d();
+    MPU_SCL_L();
+}
+
+static void i2c_stop(void)
+{
+    MPU_SCL_L(); MPU_SDA_L(); i2c_d();
+    MPU_SCL_H(); i2c_d();
+    MPU_SDA_H(); i2c_d();
+}
+
+/* 返回 0 = 收到 ACK */
+static uint8_t i2c_wr(uint8_t b)
+{
+    uint8_t i, ack;
+    for (i=0u; i<8u; i++) {
+        MPU_SCL_L();
+        if ((b & 0x80u)!=0u) { MPU_SDA_H(); } else { MPU_SDA_L(); }
+        i2c_d(); MPU_SCL_H(); i2c_d();
+        b = (uint8_t)(b<<1);
+    }
+    MPU_SCL_L(); MPU_SDA_H(); i2c_d(); MPU_SCL_H(); i2c_d();
+    ack = MPU_SDA_GET() ? 1u : 0u;
+    MPU_SCL_L(); i2c_d();
+    return ack;
+}
+
+/* nack=1 发 NACK(最后一字节)，nack=0 发 ACK */
+static uint8_t i2c_rd(uint8_t nack)
+{
+    uint8_t i, b=0u;
+    MPU_SDA_H();
+    for (i=0u; i<8u; i++) {
+        MPU_SCL_L(); i2c_d();
+        MPU_SCL_H(); i2c_d();
+        b = (uint8_t)((b<<1) | (MPU_SDA_GET() ? 1u : 0u));
+    }
+    MPU_SCL_L();
+    if (nack!=0u) { MPU_SDA_H(); } else { MPU_SDA_L(); }
+    i2c_d(); MPU_SCL_H(); i2c_d();
+    MPU_SCL_L(); MPU_SDA_H(); i2c_d();
+    return b;
+}
+
+static uint8_t mpu_wr_reg(uint8_t reg, uint8_t val)
+{
+    uint8_t ack;
+    i2c_start(); ack = i2c_wr(MPU_ADDR);
+    if (ack==0u) { ack = i2c_wr(reg); }
+    if (ack==0u) { ack = i2c_wr(val); }
+    i2c_stop();
+    return ack;
+}
+
+static uint8_t mpu_rd_buf(uint8_t reg, uint8_t *buf, uint8_t n)
+{
+    uint8_t i, ack;
+    i2c_start(); ack = i2c_wr(MPU_ADDR);
+    if (ack==0u) { ack = i2c_wr(reg); }
+    if (ack!=0u) { i2c_stop(); return 1u; }
+    i2c_start(); ack = i2c_wr((uint8_t)(MPU_ADDR | 1u));
+    if (ack!=0u) { i2c_stop(); return 1u; }
+    for (i=0u; i<n; i++) { buf[i] = i2c_rd((uint8_t)(i==(uint8_t)(n-1u))); }
+    i2c_stop();
+    return 0u;
+}
+
+static void mpu_init(void)
+{
+    uint8_t id = 0u;
+    /* 只动 PB6(bit24-27)/PB7(bit28-31)，不碰 RGB 用的 PB0/PB1/PB5 */
+    GPIOB->CRL &= ~((0xFUL<<24)|(0xFUL<<28));
+    GPIOB->CRL |=  ((0x3UL<<24)|(0x7UL<<28));   /* PB6 通用推挽, PB7 开漏 50MHz */
+    MPU_SCL_H(); MPU_SDA_H();
+    lcd_delay_ms(50u);
+    /* 【触屏修复】mpu_init() 在调度器启动之前被调用，绝不能在这里用 uart_print()
+       —— 它内部会 xSemaphoreTake(g_mtxPrint, portMAX_DELAY)，属于在调度器未启动时
+       调用 FreeRTOS API，会把系统拖死/触发断言。只置标志，打印交给 App_Task。 */
+    if ((mpu_rd_buf(0x75u, &id, 1u)!=0u) || (id!=0x68u)) {
+        g_mpuOk = 0u;
+        return;
+    }
+    (void)mpu_wr_reg(0x6Bu, 0x00u);   /* PWR_MGMT_1: 唤醒，时钟用内部 8M */
+    (void)mpu_wr_reg(0x1Cu, 0x08u);   /* ACCEL_CONFIG: ±4g (8192 LSB/g) */
+    (void)mpu_wr_reg(0x1Au, 0x04u);   /* CONFIG: DLPF 20Hz */
+    g_mpuOk = 1u;
+}
+
+/* 子任务7：STEP —— 50Hz 采样 + 动态基线阈值计步，只在晃动时更新 g_steps */
+static void Task_STEP(void *arg)
+{
+    uint8_t b[6];
+    int32_t ax, ay, az, mag, base = 0, diff;
+    uint32_t last = 0u, now;
+    uint8_t armed = 1u;
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (g_mpuOk == 0u) { continue; }
+        if (mpu_rd_buf(0x3Bu, b, 6u) != 0u) { continue; }
+        ax = (int32_t)(int16_t)(((uint16_t)b[0]<<8) | b[1]);
+        ay = (int32_t)(int16_t)(((uint16_t)b[2]<<8) | b[3]);
+        az = (int32_t)(int16_t)(((uint16_t)b[4]<<8) | b[5]);
+        if (ax<0) { ax=-ax; } if (ay<0) { ay=-ay; } if (az<0) { az=-az; }
+        mag = ax+ay+az;
+        if (base == 0) { base = mag; continue; }    /* 首帧建立基线 */
+        base += (mag - base) / 16;                   /* 缓慢跟随静止姿态(约 320ms) */
+        diff = mag - base;
+        if (diff<0) { diff=-diff; }
+        now = xTaskGetTickCount();
+        if ((diff > STEP_THR) && (armed!=0u) && ((now-last) >= pdMS_TO_TICKS(STEP_MIN_MS))) {
+            g_steps++;
+            last = now;
+            armed = 0u;
+        }
+        if (diff < STEP_REARM) { armed = 1u; }       /* 必须先回落，防一次晃动连计 */
+    }
 }
 
 
@@ -1078,7 +1242,7 @@ static void lcd_show_page1(void)
     /* 卡片3：传感器状态 */
     lcd_panel(218u, 256u);
     lcd_show_string(28u, 230u, (g_dhtValid != 0u) ? "DHT11 OK" : "DHT11 --", CLR_GRASS, 2u);
-    lcd_show_string(140u, 234u, "MPU6050 OK", CLR_GRASS, 1u);
+    lcd_show_string(140u, 234u, (g_mpuOk!=0u) ? "MPU6050 OK" : "MPU6050 --", CLR_GRASS, 1u);
 
     /* 右下角 Motion > 按钮 */
     lcd_button(120u, 220u, 268u, 300u, "Motion >");
@@ -1174,22 +1338,31 @@ static void lcd_show_blue_page(void)
 }
 
 /* 子任务6：TFT LCD —— Smart Band 3页，触屏换页 + K2 换页（防闪版）。
- * 换页检测：触屏用 PENIRQ 边沿(未按->按下)，点屏任意处 -> 下一页循环；
+ * 换页检测：触屏用 tp_pressed()（PENIRQ 低 或 XPT2046 X 坐标有效）边沿触发，
+ *           点屏任意处 -> 下一页循环 1/3->2/3->3/3->1/3；20ms 轮询、连续 2 周期确认。
  *           K2 在 Task_KEY 里改同一个 g_oledMode，这里比较 g_oledLast 统一捕获。
  * 防闪关键：只有页号变化才整页重绘一次；不换页时每 1s 只刷几个定宽数字块，
- *           绝不 lcd_clear() 全屏清屏。100ms 轮询只做检测，不写屏。 */
+ *           绝不 lcd_clear() 全屏清屏。20ms 轮询只做检测，不写屏。 */
 static void Task_OLED(void *arg)
 {
-    uint8_t tp_prev = 0u;
+    uint8_t tp_prev = 0u, tp_cnt = 0u;
     uint32_t last_refresh = 0u;
     (void)arg;
     for (;;) {
-        uint8_t tp_now = TP_PRESSED() ? 1u : 0u;
+        uint8_t tp_now = tp_pressed();
         uint32_t now = xTaskGetTickCount();
-        if (tp_now && !tp_prev && touch_tap()) {
-            g_oledMode = (uint8_t)((g_oledMode + 1u) % 3u);
-        }
-        tp_prev = tp_now;
+        /* 【触屏修复】20ms 轮询 + 连续 2 周期按下确认：
+           ① 不再调 touch_tap()，去掉忙等松手长时间占住 OLED 任务；
+           ② 滤掉 DHT11 探测 PE4 时把 PENIRQ 拉低约 20ms 造成的假触摸毛刺；
+           ③ tp_prev 保证按住不放只换一页，松手后才响应下一次按下。
+           这里只做检测，不写屏，防闪逻辑完全不变。 */
+        if (tp_now != 0u) {
+            if (tp_cnt < 2u) { tp_cnt++; }
+            if ((tp_cnt >= 2u) && (tp_prev == 0u)) {
+                g_oledMode = (uint8_t)((g_oledMode + 1u) % 3u);
+                tp_prev = 1u;
+            }
+        } else { tp_cnt = 0u; tp_prev = 0u; }
         if (g_oledMode != g_oledLast) {
             g_oledLast = g_oledMode;
             if      (g_oledMode == 0u) { lcd_show_page1(); }
@@ -1200,7 +1373,7 @@ static void Task_OLED(void *arg)
             last_refresh = now;
             lcd_refresh_dynamic();      /* 只重画数字小块，不清全屏 */
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
@@ -1213,6 +1386,9 @@ static void App_Task(void *arg)
     uart_print(" STM32F103VET6  FreeRTOS  MAIN -> 5 CHILDREN\r\n");
     uart_print(" 1=LED ON  2=LED OFF  3=BEEP ON  4=BEEP OFF  0=ALL OFF\r\n");
     uart_print(" DHT11 TEMP/HUMI every 2s (PE6/JP4 or PE4/E4)\r\n");
+    /* 【触屏修复】MPU6050 在线状态在调度器启动后打印（原在 mpu_init() 里违规调用 uart_print） */
+    if (g_mpuOk != 0u) { uart_print("MPU6050 ONLINE - step counter ready\r\n"); }
+    else               { uart_print("MPU6050 OFFLINE - check PB6/PB7\r\n"); }
     uart_print("================================\r\n");
 
     /* 主任务负责创建全部 5 个功能子任务 —— 体现"主任务管理子任务" */
@@ -1222,6 +1398,7 @@ static void App_Task(void *arg)
     xTaskCreate(Task_CMD,    "CMD",    128, NULL, 4, &g_hCMD);
     xTaskCreate(Task_DHT11,  "DHT",    256, NULL, 2, &g_hDHT);
     xTaskCreate(Task_OLED,    "OLED",   512, NULL, 2, &g_hOLED);
+    xTaskCreate(Task_STEP,    "STEP",   256, NULL, 1, NULL);  /* 【触屏修复】降到 1，不与 OLED(2) 抢时间片 */
 
     /* 管理循环：主任务常驻，周期性打印 READY；子任务由调度器独立运行。
        需要时可在此用保存的句柄做 vTaskSuspend/vTaskResume/vTaskDelete。 */
@@ -1253,6 +1430,7 @@ int main(void)
     usart1_init();
     dwt_init();
     lcd_init();                        /* 初始化 ILI9341 TFT LCD (FSMC) */
+    mpu_init();                        /* 软件 I2C(PB6/PB7) 探测 MPU6050，自检页据此显示在线状态 */
     g_oledMode=0u; g_oledLast=0u; g_dhtValid=0u; g_steps=0u;  /* 默认 1/3 页；自检已画首页，任务不再整页重绘 */
     /* 上电自检：不等 RTOS 任务，立即画一次 1/3 首页。
        若这样仍白屏，则问题在 LCD 驱动/硬件；若能看到，则任务调度正常。 */
