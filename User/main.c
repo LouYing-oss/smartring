@@ -174,7 +174,9 @@ static volatile uint8_t  g_beeperOn;    /* 1=蜂鸣器响 */
 static volatile uint8_t  g_echoStarted; /* 收到首个字符后置 1 */
 
 /* LCD 屏幕状态与 DHT11 最新值（DHT11任务写，LCD任务读） */
-static volatile uint8_t  g_oledMode;    /* 0=黑屏(显示温湿度), 1=蓝屏(显示IMUN等) */
+static volatile uint8_t  g_oledMode;    /* Smart Band 3页: 0=1/3 Smart Band, 1=2/3 Motion, 2=3/3 About */
+static volatile uint8_t  g_oledLast;    /* 上次实际绘制的页号，用于"换页才整页重绘" */
+static volatile uint32_t g_steps;      /* 总步数：接上 MPU6050 计步算法后由任务更新 */
 static volatile uint8_t  g_blPolarity;  /* 背光极性: 0=低电平点亮(野火默认), 1=高电平点亮 */
 static volatile uint8_t  g_dhtValid;    /* 1=已有有效温湿度数据 */
 static volatile uint8_t  g_tempInt, g_tempDec, g_humiInt, g_humiDec;
@@ -437,6 +439,10 @@ static void rgb_gpio_to_af(void)
 #define CLR_YELLOW  ((uint16_t)0xFFE0u)
 #define CLR_CYAN    ((uint16_t)0x07FFu)   /* 青色：标签/湿度 */
 #define CLR_LBLUE   ((uint16_t)0x05DFu)   /* 浅蓝：进度条底 */
+/* 【Smart Band 3页 UI 新增配色】仿参考照片 */
+#define CLR_PANEL   ((uint16_t)0xAC19u)   /* 淡紫卡片底 */
+#define CLR_BTN     ((uint16_t)0xFF72u)   /* 浅黄按钮底 */
+#define CLR_GRASS   ((uint16_t)0x8FE2u)   /* 亮绿：STEPS 数字 */
 
 #define LCD_W   240u
 #define LCD_H   320u
@@ -872,9 +878,9 @@ static void Task_KEY(void *arg)
                 }
                 EXTI->PR=EXTI0_LINE; EXTI->IMR|=EXTI0_LINE;
             } else if (ev == 2u) {
-                /* K2 = 切换 P1/P2 页面 */
+                /* K2 = 切换 Smart Band 3 页（与触屏换页共用同一页号，循环 +1） */
                 if ((GPIOC->IDR & KEY2_PIN)!=0UL) {
-                    g_oledMode = (g_oledMode==0u) ? 1u : 0u;
+                    g_oledMode = (uint8_t)((g_oledMode + 1u) % 3u);
                 }
                 EXTI->PR=EXTI13_LINE; EXTI->IMR|=EXTI13_LINE;
             }
@@ -981,98 +987,220 @@ static void lcd_progress(uint16_t y, uint8_t percent)
     if (fill > 0u) { lcd_fill_rect(20u, y, (uint16_t)(20u+fill), (uint16_t)(y+22u), CLR_BLUE); }
 }
 
-/* P1 页 —— 温湿度监测（竖屏 240x320，仿参考图布局） */
+/* ================= Smart Band 3页 UI 公共绘制件 =================
+ * 只调用已有 lcd_fill_rect / lcd_show_string / lcd_draw_hz，不改底层驱动。
+ * 注意：lcd_draw_char 用全局 g_lcdBg 填字符背景，所以每画完一块底色就要把
+ * g_lcdBg 同步成该块底色，否则文字会带深蓝色方块。                        */
+
+/* 标题条：8 段横向橙色渐变（仿参考照片左橙右浅橙） */
+static const uint16_t s_orange[8] = {
+    0xFA80u, 0xFAC0u, 0xFB00u, 0xFB40u, 0xFB80u, 0xFBC0u, 0xFC00u, 0xFC40u
+};
+
+/* 数字定宽格式化：width 位，不足用 pad 补齐 */
+static uint8_t fmt_num(char *out, uint32_t v, uint8_t width, char pad)
+{
+    char t[10];
+    uint8_t k = 0u, i, n = 0u;
+    do { t[k++] = (char)('0' + (v % 10u)); v /= 10u; } while (v > 0u);
+    for (i = k; i < width; i++) { out[n++] = pad; }
+    while (k > 0u) { out[n++] = t[--k]; }
+    out[n] = '\0';
+    return n;
+}
+
+/* 橙色渐变标题条 + 标题 + 右上 "n/3" 蓝底页码 */
+static void lcd_title_bar(const char *title, const char *num)
+{
+    uint8_t i;
+    for (i = 0u; i < 8u; i++) {
+        lcd_fill_rect((uint16_t)(20u + i*25u), 8u, (uint16_t)(44u + i*25u), 40u, s_orange[i]);
+    }
+    g_lcdBg = 0xFC00u;
+    lcd_show_string(28u, 16u, title, CLR_WHITE, 2u);
+    lcd_fill_rect(182u, 12u, 222u, 36u, CLR_BLUE);
+    g_lcdBg = CLR_BLUE;
+    lcd_show_string(184u, 18u, num, CLR_WHITE, 2u);
+}
+
+/* 淡紫卡片：白色细边框 + 淡紫底，y0..y1 为外框范围 */
+static void lcd_panel(uint16_t y0, uint16_t y1)
+{
+    lcd_fill_rect(20u, y0, 220u, y1, CLR_WHITE);
+    lcd_fill_rect(22u, (uint16_t)(y0+2u), 218u, (uint16_t)(y1-2u), CLR_PANEL);
+    g_lcdBg = CLR_PANEL;
+}
+
+/* 浅黄按钮 + 居中蓝字（scale=2, 字宽 12px / 字高 14px） */
+static void lcd_button(uint16_t x0, uint16_t x1, uint16_t y0, uint16_t y1, const char *s)
+{
+    uint16_t len = 0u, w, tx, ty;
+    const char *p = s;
+    while (*p != '\0') { len++; p++; }
+    w  = (uint16_t)(len * 12u);
+    tx = (uint16_t)((x0 + x1 - w) / 2u);
+    ty = (uint16_t)((y0 + y1 - 14u) / 2u);
+    lcd_fill_rect(x0, y0, x1, y1, CLR_BTN);
+    g_lcdBg = CLR_BTN;
+    lcd_show_string(tx, ty, s, CLR_BLUE, 2u);
+}
+
+/* ===== 1/3 页：Smart Band 计步主页（仿照片1） =====
+ * STEPS / ENVIRONMENT(HUMI来自真实DHT11) / 传感器状态 / Motion > 按钮 */
 static void lcd_show_page1(void)
 {
-    char line[40];
+    char buf[12];
     uint32_t secs = xTaskGetTickCount() / 1000UL;
     lcd_clear(CLR_BLUE);
-    lcd_show_string_center(6u,  "TEMP & HUMIDITY", CLR_WHITE, 2u);
-    lcd_show_string(206u, 6u, "P1", CLR_WHITE, 2u);
-    lcd_hline(26u, CLR_CYAN);
-    lcd_show_string(10u, 34u, "DHT11", CLR_GREEN, 2u);
-    lcd_show_string(70u, 34u, "ONLINE", CLR_GREEN, 2u);
+    lcd_title_bar("Smart Band", "1/3");
 
-    lcd_show_string(12u, 62u, "TEMPERATURE", CLR_CYAN, 2u);
-    if (g_dhtValid != 0u) {
-        oled_line_value(line, "", g_tempInt, g_tempDec, " C");
-        lcd_show_string_center(84u, line, CLR_YELLOW, 5u);
-    } else {
-        lcd_show_string_center(84u, "--.- C", CLR_YELLOW, 5u);
-    }
-    lcd_hline(126u, CLR_CYAN);
+    /* 卡片1：STEPS */
+    lcd_panel(52u, 132u);
+    lcd_show_string(28u, 60u, "STEPS", CLR_WHITE, 2u);
+    fmt_num(buf, g_steps, 5u, '0');
+    lcd_show_string(28u, 82u, buf, CLR_GRASS, 5u);       /* 绿色大字 00150 */
+    lcd_fill_rect(28u, 114u, 212u, 128u, CLR_LBLUE);      /* 进度条底 */
+    lcd_fill_rect(28u, 114u, 138u, 128u, CLR_BLUE);      /* 60% 填充 */
+    g_lcdBg = CLR_LBLUE;
+    lcd_show_string_center(116u, "12", CLR_BLUE, 1u);
 
-    lcd_show_string(12u, 136u, "HUMIDITY", CLR_CYAN, 2u);
-    if (g_dhtValid != 0u) {
-        oled_line_value(line, "", g_humiInt, g_humiDec, " %RH");
-        lcd_show_string_center(158u, line, CLR_WHITE, 5u);
-    } else {
-        lcd_show_string_center(158u, "--.-%RH", CLR_WHITE, 5u);
-    }
-    lcd_hline(200u, CLR_CYAN);
+    /* 卡片2：ENVIRONMENT */
+    lcd_panel(138u, 212u);
+    lcd_show_string(28u, 144u, "ENVIRONMENT", CLR_WHITE, 2u);
+    lcd_show_string(28u, 168u, "HUMI", CLR_CYAN, 2u);
+    if (g_dhtValid != 0u) { fmt_num(buf, g_humiInt, 2u, ' '); }
+    else                  { buf[0]='-'; buf[1]='-'; buf[2]='\0'; }
+    lcd_show_string(100u, 168u, buf, CLR_CYAN, 2u);
+    lcd_show_string(28u, 190u, "RUN", CLR_WHITE, 2u);
+    fmt_num(buf, secs, 6u, '0');
+    lcd_show_string(100u, 190u, buf, CLR_WHITE, 2u);
 
-    lcd_show_string(12u, 210u, "RUN TIME(s)", CLR_CYAN, 2u);
-    {
-        uint8_t n=0u; char buf[8];
-        if (secs>=100u) { buf[n++]=(char)('0'+(secs/100u)%10u); }
-        if (secs>=10u)  { buf[n++]=(char)('0'+(secs/10u)%10u); }
-        buf[n++]=(char)('0'+secs%10u); buf[n]='\0';
-        lcd_show_string(160u, 210u, buf, CLR_WHITE, 2u);
-    }
-    lcd_progress(240u, 60u);
-    lcd_show_string_center(280u, "K1:BEEP  K2:PAGE", CLR_WHITE, 2u);
+    /* 卡片3：传感器状态 */
+    lcd_panel(218u, 256u);
+    lcd_show_string(28u, 230u, (g_dhtValid != 0u) ? "DHT11 OK" : "DHT11 --", CLR_GRASS, 2u);
+    lcd_show_string(140u, 234u, "MPU6050 OK", CLR_GRASS, 1u);
+
+    /* 右下角 Motion > 按钮 */
+    lcd_button(120u, 220u, 268u, 300u, "Motion >");
 }
 
-/* P2 页 —— 学生信息（竖屏 240x320，仿参考图布局） */
+/* ===== 2/3 页：Motion（仿照片2） =====
+ * 加速度/陀螺仪/温度/步数为占位显示，接上 MPU6050 后由数据替换 */
 static void lcd_show_page2(void)
 {
+    char buf[12];
     lcd_clear(CLR_BLUE);
-    lcd_show_string_center(6u, "STUDENT INFO", CLR_WHITE, 2u);
-    lcd_show_string(206u, 6u, "P2", CLR_WHITE, 2u);
-    lcd_hline(26u, CLR_CYAN);
+    lcd_title_bar("Motion", "2/3");
 
-    /* 中文姓名“娄颖” 32x32 黄色，居中 */
-    lcd_draw_hz((uint16_t)((LCD_W-64u)/2u), 40u, 0u, CLR_YELLOW);
-    lcd_draw_hz((uint16_t)((LCD_W-64u)/2u + 32u), 40u, 1u, CLR_YELLOW);
-    lcd_show_string_center(78u, " LouYing ", CLR_CYAN, 3u);
-    lcd_hline(110u, CLR_CYAN);
+    lcd_panel(48u, 122u);
+    lcd_show_string(28u, 54u, "ACCELEROMETER (raw)", CLR_CYAN, 1u);
+    lcd_show_string(28u, 84u, "X-3842 Y 15908 Z -284", CLR_WHITE, 1u);
 
-    lcd_show_string(12u, 120u, "STUDENT ID", CLR_CYAN, 2u);
-    lcd_show_string_center(142u, "249051191048", CLR_WHITE, 3u);
-    lcd_hline(170u, CLR_CYAN);
+    lcd_panel(128u, 202u);
+    lcd_show_string(28u, 134u, "GYROSCOPE (raw)", CLR_CYAN, 1u);
+    lcd_show_string(28u, 164u, "X -54 Y 31 Z 1", CLR_WHITE, 1u);
 
-    lcd_show_string(12u, 180u, "IMUN", CLR_YELLOW, 3u);
-    lcd_show_string(12u, 210u, "MAJOR", CLR_CYAN, 2u);
-    lcd_show_string(12u, 228u, "APPLIED PHYSICS", CLR_WHITE, 2u);
+    lcd_panel(208u, 256u);
+    lcd_show_string(28u, 224u, "TEMP", CLR_CYAN, 2u);
+    if (g_dhtValid != 0u) { fmt_num(buf, g_tempInt, 2u, ' '); }
+    else                  { buf[0]='-'; buf[1]='-'; buf[2]='\0'; }
+    lcd_show_string(84u, 224u, buf, CLR_WHITE, 2u);
+    lcd_show_string(112u, 224u, ".0 C", CLR_WHITE, 2u);
+    lcd_show_string(152u, 224u, "STEP", CLR_GRASS, 2u);
+    fmt_num(buf, g_steps, 5u, '0');
+    lcd_show_string(160u, 244u, buf, CLR_GRASS, 1u);
 
-    lcd_progress(258u, 100u);
-    lcd_show_string_center(288u, "K1:BEEP  K2:PAGE", CLR_WHITE, 2u);
+    lcd_button(24u, 108u, 268u, 300u, "< Back");
+    lcd_button(132u, 220u, 268u, 300u, "About >");
 }
 
-/* 【验证步骤3】上电自检：改为调用完整 P2 学生信息页，
- * 用于确认中文字模/居中/分隔线/进度条等完整绘制链路都能刷出。
- * 位置：main.c 约 974-979 行；main() 中 lcd_init() 之后立即调用本函数。 */
+/* ===== 3/3 页：About 学生信息（保留原 P2 全部内容） ===== */
+static void lcd_show_page3(void)
+{
+    lcd_clear(CLR_BLUE);
+    lcd_title_bar("About", "3/3");
+
+    lcd_panel(48u, 128u);
+    lcd_draw_hz(88u, 56u, 0u, CLR_YELLOW);              /* 娄 */
+    lcd_draw_hz(120u, 56u, 1u, CLR_YELLOW);             /* 颖 */
+    lcd_show_string_center(98u, " LouYing ", CLR_CYAN, 2u);
+
+    lcd_panel(134u, 186u);
+    lcd_show_string(28u, 140u, "STUDENT ID", CLR_CYAN, 2u);
+    lcd_show_string_center(162u, "249051191048", CLR_WHITE, 2u);
+
+    lcd_panel(192u, 256u);
+    lcd_show_string(28u, 200u, "IMUN", CLR_YELLOW, 2u);
+    lcd_show_string(28u, 222u, "MAJOR", CLR_CYAN, 2u);
+    lcd_show_string(28u, 242u, "APPLIED PHYSICS", CLR_WHITE, 1u);
+
+    lcd_button(24u, 108u, 268u, 300u, "< Back");
+}
+
+/* ===== 消除闪烁：局部刷新动态数值 =====
+ * 旧做法每 300ms lcd_clear() 全屏清屏 + 整页重画，76800 像素逐点写 GRAM 的过程
+ * 肉眼可见，就是"老是闪"的根因。现在整页只在换页时画一次，平时只重画几个
+ * 定宽数字块。lcd_draw_char 本身会用 g_lcdBg 填满整个字符矩形，等于自动擦掉
+ * 旧数字，所以这里不需要额外的 lcd_fill_rect 擦除（少一次写屏 = 更不容易闪）。 */
+static void lcd_refresh_dynamic(void)
+{
+    char buf[12];
+    uint32_t secs;
+    g_lcdBg = CLR_PANEL;               /* 所有动态数字都在淡紫卡片上 */
+    if (g_oledMode == 0u) {
+        fmt_num(buf, g_steps, 5u, '0');
+        lcd_show_string(28u, 82u, buf, CLR_GRASS, 5u);          /* STEPS */
+        if (g_dhtValid != 0u) { fmt_num(buf, g_humiInt, 2u, ' '); }
+        else                  { buf[0]='-'; buf[1]='-'; buf[2]='\0'; }
+        lcd_show_string(100u, 168u, buf, CLR_CYAN, 2u);         /* HUMI */
+        secs = xTaskGetTickCount() / 1000UL;
+        fmt_num(buf, secs, 6u, '0');
+        lcd_show_string(100u, 190u, buf, CLR_WHITE, 2u);         /* RUN */
+        lcd_show_string(28u, 230u, (g_dhtValid != 0u) ? "DHT11 OK" : "DHT11 --", CLR_GRASS, 2u);
+    } else if (g_oledMode == 1u) {
+        if (g_dhtValid != 0u) { fmt_num(buf, g_tempInt, 2u, ' '); }
+        else                  { buf[0]='-'; buf[1]='-'; buf[2]='\0'; }
+        lcd_show_string(84u, 224u, buf, CLR_WHITE, 2u);          /* TEMP */
+        fmt_num(buf, g_steps, 5u, '0');
+        lcd_show_string(160u, 244u, buf, CLR_GRASS, 1u);          /* STEP */
+    }
+    /* 3/3 About 页全静态，不需要刷新 */
+}
+
+/* 上电自检：lcd_init() 之后立即画一次 1/3 首页，确认整条绘制链路可用 */
 static void lcd_show_blue_page(void)
 {
-    lcd_show_page2();
+    lcd_show_page1();
 }
 
-/* 子任务6：TFT LCD —— 【验证步骤10】触屏换页：点屏任意处切 P1/P2，K2 同样可切页。
- * 位置：main.c 约 1052 行。只用 PENIRQ 边沿触发(未按->按下)才换页，300ms 轮询防连切。
- * 两页都保留：0=P1 温湿度页, 1=P2 学生信息页。 */
+/* 子任务6：TFT LCD —— Smart Band 3页，触屏换页 + K2 换页（防闪版）。
+ * 换页检测：触屏用 PENIRQ 边沿(未按->按下)，点屏任意处 -> 下一页循环；
+ *           K2 在 Task_KEY 里改同一个 g_oledMode，这里比较 g_oledLast 统一捕获。
+ * 防闪关键：只有页号变化才整页重绘一次；不换页时每 1s 只刷几个定宽数字块，
+ *           绝不 lcd_clear() 全屏清屏。100ms 轮询只做检测，不写屏。 */
 static void Task_OLED(void *arg)
 {
     uint8_t tp_prev = 0u;
+    uint32_t last_refresh = 0u;
     (void)arg;
     for (;;) {
         uint8_t tp_now = TP_PRESSED() ? 1u : 0u;
+        uint32_t now = xTaskGetTickCount();
         if (tp_now && !tp_prev && touch_tap()) {
-            g_oledMode = (g_oledMode == 0u) ? 1u : 0u;
+            g_oledMode = (uint8_t)((g_oledMode + 1u) % 3u);
         }
         tp_prev = tp_now;
-        if (g_oledMode == 0u) { lcd_show_page1(); }
-        else                  { lcd_show_page2(); }
-        vTaskDelay(pdMS_TO_TICKS(300));
+        if (g_oledMode != g_oledLast) {
+            g_oledLast = g_oledMode;
+            if      (g_oledMode == 0u) { lcd_show_page1(); }
+            else if (g_oledMode == 1u) { lcd_show_page2(); }
+            else                      { lcd_show_page3(); }
+            last_refresh = now;         /* 刚整页画过，数值已是最新 */
+        } else if ((now - last_refresh) >= pdMS_TO_TICKS(1000)) {
+            last_refresh = now;
+            lcd_refresh_dynamic();      /* 只重画数字小块，不清全屏 */
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
@@ -1125,8 +1253,8 @@ int main(void)
     usart1_init();
     dwt_init();
     lcd_init();                        /* 初始化 ILI9341 TFT LCD (FSMC) */
-    g_oledMode=1u; g_dhtValid=0u;      /* 上电默认 P2 学生信息页(姓名/学号/IMUN)，按 K2 切到 P1 温湿度 */
-    /* 上电自检：不等 RTOS 任务，立即画一次蓝屏三行字。
+    g_oledMode=0u; g_oledLast=0u; g_dhtValid=0u; g_steps=0u;  /* 默认 1/3 页；自检已画首页，任务不再整页重绘 */
+    /* 上电自检：不等 RTOS 任务，立即画一次 1/3 首页。
        若这样仍白屏，则问题在 LCD 驱动/硬件；若能看到，则任务调度正常。 */
     lcd_show_blue_page();
     g_blPolarity=0u;                   /* 背光默认低电平点亮 */

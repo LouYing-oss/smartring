@@ -1,0 +1,204 @@
+/**
+ *****************************************************************************
+ * @file    main.c
+ * @brief   Main entry (standard RTOS pattern, Fire Task09 style)
+ *
+ *  Board : Fire ZhinanZhe (STM32F103VET6)
+ *  Tasks : 7 tasks managed by FreeRTOS
+ *          1) KEY    - K1(PA0) short=SOS / long=backlight, K2(PC13)=LED
+ *          2) UART   - USART1 RXNE interrupt + queue (serial commands)
+ *          3) LED    - RGB seven-color cycling, one color per 500ms
+ *          4) BEEP   - SOS state machine, can be stopped at any time
+ *          5) DHT11  - temperature/humidity -> UART every 1000ms
+ *          6) LCD    - three-page ILI9341 UI, 100ms dynamic refresh
+ *          7) TOUCH  - XPT2046 touchscreen, tap About/Back to switch page
+ *
+ *  Commands (USART1, 115200 8N1): 1=LED ON 2=LED OFF 3=SOS 4=BEEP OFF 0=ALL OFF
+ *  Page switching uses the XPT2046 touchscreen (tap [About >] / [Back <]).
+ *
+ *  Wiring: DHT11 DATA->PE6, RGB R=PB5/G=PB0/B=PB1, Buzzer=PA8,
+ *          K1=PA0, K2=PC13, USART1 TX=PA9/RX=PA10,
+ *          LCD: FSMC NE1=PD7 RS=PD11 RST=PE1 BL=PD12 (active low).
+ *          TOUCH: XPT2046 CLK=PE0 CS=PD13 DIN=PE2 DOUT=PE3 PENIRQ=PE4.
+ *****************************************************************************
+ */
+
+#include "stm32f10x.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+
+#include "app.config.hex"
+#include "app_tasks.h"
+
+#include "bsp_led.h"
+#include "bsp_beep.h"
+#include "bsp_usart.h"
+#include "bsp_exti.h"
+#include "bsp_delay.h"
+#include "bsp_rtc.h"
+#include "bsp_xpt2046.h"
+#include "bsp_lcd.h"
+#include "bsp_dht11.h"
+
+#include <stdio.h>     /* for printf -> USART1 redirect */
+#include <string.h>
+
+/* task handles (kept here; used by AppTaskCreate) */
+TaskHandle_t AppTaskCreate_Handle = NULL;
+TaskHandle_t KeyTask_Handle   = NULL;
+TaskHandle_t UartTask_Handle  = NULL;
+TaskHandle_t LedTask_Handle   = NULL;
+TaskHandle_t BeepTask_Handle  = NULL;
+TaskHandle_t Dht11Task_Handle = NULL;
+TaskHandle_t LcdTask_Handle   = NULL;
+TaskHandle_t TouchTask_Handle = NULL;
+
+/* -------------------------------------------------------------------------- */
+/*  printf redirect: send every printf() over USART1 (115200 8N1)             */
+/* -------------------------------------------------------------------------- */
+#ifdef __GNUC__
+    /* GCC (STM32CubeIDE / Makefile) uses _write via newlib-nano               */
+    int _write(int fd, char *ptr, int len)
+    {
+        (void)fd;
+        for (int i = 0; i < len; i++)
+        {
+            while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET);
+            USART_SendData(USART1, (uint8_t)ptr[i]);
+        }
+        return len;
+    }
+#else
+    /* Keil MDK-ARM (AC5) uses fputc                                          */
+    int fputc(int ch, FILE *f)
+    {
+        (void)f;
+        while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET);
+        USART_SendData(USART1, (uint8_t)ch);
+        return ch;
+    }
+#endif
+
+/* -------------------------------------------------------------------------- */
+/*  BSP hardware initialization: every peripheral used by the seven tasks     */
+/* -------------------------------------------------------------------------- */
+static void BSP_Init(void)
+{
+    /* FreeRTOS + Cortex-M3: use priority group 4 (all bits = preemption).     */
+    /* Must match FreeRTOSConfig.h (configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY) */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
+
+    Delay_Init();       /* DWT counter for DHT11/TPAD us timing */
+    USART1_Init();      /* USART1 115200 8N1 + RXNE interrupt */
+    LED_Init();         /* RGB TIM3 PWM */
+    BEEP_Init();        /* buzzer GPIO */
+    EXTI_Key_Init();    /* K1/K2 EXTI rising edge */
+    RTC_Init();         /* LSE/LSI RTC, UTC seconds, BKP_DR1 = 0x5A5A */
+    XPT2046_Init();     /* XPT2046 resistive touch: PE0/PE2/PE3/PE4/PD13 */
+    DHT11_Init();       /* DHT11 data line PE6 */
+    /* ILI9341 is initialised inside LCD_Task (after the scheduler starts) */
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Startup task: create the 7 tasks in a critical section, then self-delete  */
+/* -------------------------------------------------------------------------- */
+void AppTaskCreate(void *argument)
+{
+    (void)argument;
+
+    taskENTER_CRITICAL();
+
+    /* 1) KEY task */
+    xTaskCreate((TaskFunction_t)KEY_Task,
+                "KEY_Task", STACK_SIZE_KEY, NULL, TASK_PRIO_KEY, &KeyTask_Handle);
+
+    /* 2) UART task */
+    xTaskCreate((TaskFunction_t)UART_Task,
+                "UART_Task", STACK_SIZE_UART, NULL, TASK_PRIO_UART, &UartTask_Handle);
+
+    /* 3) LED task */
+    xTaskCreate((TaskFunction_t)LED_Task,
+                "LED_Task", STACK_SIZE_LED, NULL, TASK_PRIO_LED, &LedTask_Handle);
+
+    /* 4) BEEP task */
+    xTaskCreate((TaskFunction_t)BEEP_Task,
+                "BEEP_Task", STACK_SIZE_BEEP, NULL, TASK_PRIO_BEEP, &BeepTask_Handle);
+
+    /* 5) DHT11 task */
+    xTaskCreate((TaskFunction_t)DHT11_Task,
+                "DHT11_Task", STACK_SIZE_DHT11, NULL, TASK_PRIO_DHT11, &Dht11Task_Handle);
+
+    /* 6) LCD task */
+    xTaskCreate((TaskFunction_t)LCD_Task,
+                "LCD_Task", STACK_SIZE_LCD, NULL, TASK_PRIO_LCD, &LcdTask_Handle);
+
+    /* 7) TOUCH task */
+    xTaskCreate((TaskFunction_t)TOUCH_Task,
+                "TOUCH_Task", STACK_SIZE_TOUCH, NULL, TASK_PRIO_TOUCH, &TouchTask_Handle);
+
+    taskEXIT_CRITICAL();
+
+    /* startup task has done its job -> delete itself */
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief  Main function: program entry (standard RTOS pattern)
+ */
+int main(void)
+{
+    BaseType_t xReturn = pdPASS;
+
+    BSP_Init();
+
+    /* create RTOS objects before the scheduler starts */
+    q_uart_queue  = xQueueCreate(QUEUE_LEN_UART, sizeof(uint8_t));
+    q_key_queue   = xQueueCreate(QUEUE_LEN_KEY,  sizeof(uint8_t));
+    q_beep_queue  = xQueueCreate(QUEUE_LEN_BEEP, sizeof(BeepMsg_t));
+    q_led_queue   = xQueueCreate(QUEUE_LEN_LED,  sizeof(LedMsg_t));
+    g_print_mutex = xSemaphoreCreateMutex();
+    g_lcd_mutex   = xSemaphoreCreateMutex();
+
+    /* sanity check: if any critical object failed, do not start scheduler */
+    if ((q_uart_queue  == NULL) ||
+        (q_key_queue   == NULL) ||
+        (q_beep_queue  == NULL) ||
+        (q_led_queue   == NULL) ||
+        (g_print_mutex == NULL) ||
+        (g_lcd_mutex   == NULL))
+    {
+        /* fatal: one of the queues/mutexes could not be created */
+        while (1)
+        {
+        }
+    }
+
+    printf("\r\n=========================================\r\n");
+    printf(" SMART BAND - FreeRTOS TOUCH UI\r\n");
+    printf(" 7 tasks: LED / BEEP / KEY / UART / DHT11 / LCD / TOUCH\r\n");
+    printf(" CMD: 1=LED ON 2=LED OFF 3=SOS 4=BEEP OFF 0=ALL OFF\r\n");
+    printf(" KEY: K1 short=SOS, K1 long=backlight, K2 short=LED\r\n");
+    printf(" TOUCH: tap [About >] / [Back <] on LCD to switch page\r\n");
+    printf(" TIME: t=read, T+HHMMSS=set (e.g. T091530)\r\n");
+    printf("=========================================\r\n");
+
+    /* startup task: creates the 7 tasks, then self-deletes */
+    xReturn = xTaskCreate((TaskFunction_t)AppTaskCreate,
+                          (const char *)"AppTaskCreate",
+                          (uint16_t)STACK_SIZE_STARTUP,
+                          (void *)NULL,
+                          (UBaseType_t)TASK_PRIO_STARTUP,
+                          (TaskHandle_t *)&AppTaskCreate_Handle);
+
+    if (pdPASS == xReturn)
+    {
+        vTaskStartScheduler();      /* start scheduler: never returns on success */
+    }
+
+    /* Should never reach here. If it does, scheduler failed to start. */
+    for (;;)
+    {
+    }
+}
