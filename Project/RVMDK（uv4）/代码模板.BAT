@@ -17,5 +17,5 @@ SET CPU_CLOCK=0x00B71B00
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\myport.__i"
 "D:\ARM\ARMCC\Bin\ArmAsm" --Via "..\..\output\portasm._ia"
 "D:\ARM\ARMCC\Bin\ArmCC" --Via "..\..\output\heap_4.__i"
-"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\YING6666.lnp"
-"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\YING6666.axf" --i32combined --output "..\..\Output\YING6666.hex"
+"D:\ARM\ARMCC\Bin\ArmLink" --Via "..\..\Output\YING33333338.lnp"
+"D:\ARM\ARMCC\Bin\fromelf.exe" "..\..\Output\YING33333338.axf" --i32combined --output "..\..\Output\YING33333338.hex"

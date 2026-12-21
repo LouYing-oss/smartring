@@ -1,6 +1,6 @@
 /*
  * 野火"指南者" STM32F103VET6 —— FreeRTOS 两级任务架构版
- *              主任务统管 5 个子任务：七彩灯 + 蜂鸣器 + 按键 + 串口 + DHT11
+ *              主任务统管 6 个子任务：七彩灯 + 蜂鸣器 + 按键 + 串口 + DHT11 + TFT LCD
  *
  * 任务架构（main -> App_Task 主任务 -> 5 个功能子任务）：
  *   main()          : 硬件初始化 + 建 RTOS 对象 + 创建主任务 + 启动调度器
@@ -10,6 +10,8 @@
  *     Task_KEY      : 子任务3 —— K1(PA0)/K2(PC13) 按键消抖与动作
  *     Task_CMD      : 子任务4 —— 串口中断实验：命令 1/2/3/4/0 解析（从队列取字符）
  *     Task_DHT11    : 子任务5 —— DHT11 温湿度采集上传（DWT 周期计时）
+ *     Task_OLED     : 子任务6 —— ILI9341 TFT LCD 3.2" 显示（黑屏=温湿度，蓝屏=IMUN/LouYing/学号）
+ *   K1: 短按=原功能开关七彩灯；长按(>1s)=切换屏幕蓝屏/黑屏。K2/串口功能不变。
  *
  * 层次关系：5 个功能子任务全部由主任务 App_Task 创建；整个应用由 FreeRTOS 调度器统一管理。
  *
@@ -26,6 +28,7 @@
  *   BEEP : PA8=TIM1_CH1, 72MHz/36000=2kHz, CCR1=18000 为 50% 占空比
  *   KEY  : K1=PA0(EXTI0), K2=PC13(EXTI13), 按下为高(上升沿)
  *   UART : PA9=TX, PA10=RX, USART1 115200-8N1 -> CH340G
+ *   LCD  : 3.2" TFT ILI9341 320x240, FSMC NE1 16bit; RS=PD11 CS=PD7 RD=PD4 WR=PD5 RST=PE1 BL=PD12
  *   DHT11: OUT 可能在 PE6(JP4 pin6 IO2) 或 PE4(E4)，固件自动识别
  *
  * 时钟：SystemInit() HSE 8MHz -> PLL 72MHz。FreeRTOS SysTick 节拍 = 1000Hz。
@@ -59,6 +62,7 @@ typedef struct { volatile uint32_t SR,DR,BRR,CR1,CR2,CR3,GTPR; } USART_TypeDef;
 #define GPIOB_BASE      ((uint32_t)0x40010C00UL)
 #define GPIOC_BASE      ((uint32_t)0x40011000UL)
 #define GPIOE_BASE      ((uint32_t)0x40011800UL)
+#define GPIOD_BASE      ((uint32_t)0x40011400UL)
 #define FLASH_BASE      ((uint32_t)0x40022000UL)
 #define TIM3_BASE       ((uint32_t)0x40000400UL)
 #define TIM1_BASE       ((uint32_t)0x40012C00UL)
@@ -71,6 +75,7 @@ typedef struct { volatile uint32_t SR,DR,BRR,CR1,CR2,CR3,GTPR; } USART_TypeDef;
 #define GPIOB   ((GPIO_TypeDef *)GPIOB_BASE)
 #define GPIOC   ((GPIO_TypeDef *)GPIOC_BASE)
 #define GPIOE   ((GPIO_TypeDef *)GPIOE_BASE)
+#define GPIOD   ((GPIO_TypeDef *)GPIOD_BASE)
 #define FLASH   ((FLASH_TypeDef *)FLASH_BASE)
 #define TIM3    ((TIM_TypeDef *)TIM3_BASE)
 #define TIM1    ((TIM_TypeDef *)TIM1_BASE)
@@ -82,6 +87,10 @@ typedef struct { volatile uint32_t SR,DR,BRR,CR1,CR2,CR3,GTPR; } USART_TypeDef;
 #define DEMCR           (*((volatile uint32_t *)0xE000EDFCUL))
 #define DWT_CTRL        (*((volatile uint32_t *)0xE0001000UL))
 #define DWT_CYCCNT      (*((volatile uint32_t *)0xE0001004UL))
+#define RCC_AHBENR     (*((volatile uint32_t *)(RCC_BASE + 0x14UL)))
+#define FSMC_BCR1      (*((volatile uint32_t *)0xA0000000UL))
+#define FSMC_BTR1      (*((volatile uint32_t *)0xA0000004UL))
+#define FSMC_BWTR1     (*((volatile uint32_t *)0xA0000104UL))
 
 /* 编译期寄存器偏移检查 */
 typedef char chk_apb2enr[(offsetof(RCC_TypeDef,APB2ENR)==0x18UL)?1:-1];
@@ -99,6 +108,8 @@ typedef char chk_usart_brr[(offsetof(USART_TypeDef,BRR)==0x08UL)?1:-1];
 #define TIM1_EN         ((uint32_t)(1UL<<11))
 #define USART1_EN       ((uint32_t)(1UL<<14))
 #define TIM3_EN         ((uint32_t)(1UL<<1))
+#define GPIOD_EN        ((uint32_t)(1UL<<5))
+#define FSMC_EN         ((uint32_t)(1UL<<8))   /* AHBENR bit8 */
 #define TIM3_PARTIAL_REMAP ((uint32_t)(2UL<<10))
 
 /* 引脚/中断线 */
@@ -108,6 +119,15 @@ typedef char chk_usart_brr[(offsetof(USART_TypeDef,BRR)==0x08UL)?1:-1];
 #define LED_R_PIN       ((uint32_t)(1UL<<5))    /* PB5 / TIM3_CH2 */
 #define LED_G_PIN       ((uint32_t)(1UL<<0))    /* PB0 / TIM3_CH3 */
 #define LED_B_PIN       ((uint32_t)(1UL<<1))    /* PB1 / TIM3_CH4 */
+/* TFT LCD 3.2" ILI9341 (FSMC NE1 16bit): RST=PE1, BL=PD12 */
+#define LCD_RST_PIN     ((uint32_t)(1UL<<1))    /* PE1 */
+#define LCD_BL_PIN      ((uint32_t)(1UL<<12))   /* PD12 */
+#define LCD_CMD         (*((volatile uint16_t *)0x60000000UL))  /* RS=0 命令 */
+#define LCD_DATA        (*((volatile uint16_t *)0x60020000UL))  /* RS=1 数据 (A16->HADDR17) */
+/* 【颜色反相补偿】屏幕输出把写入 GRAM 的 16bit 数据按位取反(蓝0x001F->黄0xFFE0)。
+   写像素前先反一次即可抵消，显示的就是原本要的颜色。
+   只用于 GRAM 像素写入；初始化命令参数/窗口坐标走 lcd_wr_dat()，绝不能取反。 */
+#define LCD_PIX(c)      ((uint16_t)(~(uint16_t)(c) & 0xFFFFu))
 #define PWM_PERIOD      ((uint32_t)256UL)
 #define BEEP_TIM_ARR    ((uint32_t)35999UL)
 #define BEEP_TIM_CCR    ((uint32_t)18000UL)
@@ -153,6 +173,12 @@ static volatile uint8_t  g_ledIdx;      /* 当前颜色序号 */
 static volatile uint8_t  g_beeperOn;    /* 1=蜂鸣器响 */
 static volatile uint8_t  g_echoStarted; /* 收到首个字符后置 1 */
 
+/* LCD 屏幕状态与 DHT11 最新值（DHT11任务写，LCD任务读） */
+static volatile uint8_t  g_oledMode;    /* 0=黑屏(显示温湿度), 1=蓝屏(显示IMUN等) */
+static volatile uint8_t  g_blPolarity;  /* 背光极性: 0=低电平点亮(野火默认), 1=高电平点亮 */
+static volatile uint8_t  g_dhtValid;    /* 1=已有有效温湿度数据 */
+static volatile uint8_t  g_tempInt, g_tempDec, g_humiInt, g_humiDec;
+
 /* 串口发送环形缓冲（中断发送 + 互斥保护写入） */
 static volatile uint8_t  g_txBuf[TX_BUF_SIZE];
 static volatile uint32_t g_txHead;
@@ -170,7 +196,7 @@ static QueueHandle_t  g_qKey;      /* 按键事件队列，元素=uint8_t (1=K1,
 static SemaphoreHandle_t g_mtxPrint; /* 串口打印互斥量 */
 
 /* 5 个子任务句柄：由主任务保存，便于统一管理（挂起/恢复/删除） */
-static TaskHandle_t g_hLED, g_hBEEP, g_hKEY, g_hCMD, g_hDHT;
+static TaskHandle_t g_hLED, g_hBEEP, g_hKEY, g_hCMD, g_hDHT, g_hOLED;
 
 /* ---------------- 底层输出 ---------------- */
 static void set_rgb(uint8_t red, uint8_t green, uint8_t blue)
@@ -337,6 +363,10 @@ static void classroom_task(void)
         g_dhtShownSel = g_dhtSel;
     }
     dht_print_value(d);
+    /* 保存最新温湿度供 LCD 任务显示 */
+    g_humiInt  = d[0]; g_humiDec  = d[1];
+    g_tempInt  = d[2]; g_tempDec  = (uint8_t)(d[3] & 0x7FU);
+    g_dhtValid = 1u;
 }
 
 /* ---------------- 硬件初始化 ---------------- */
@@ -384,6 +414,307 @@ static void rgb_gpio_to_af(void)
     GPIOB->CRL |=  (((uint32_t)0xBUL<<0)|((uint32_t)0xBUL<<4)|((uint32_t)0xBUL<<20));
 }
 
+/* ================= ILI9341 TFT LCD 驱动（FSMC NE1 16位并口）=================
+ * 3.2" 320x240 TFT, 控制器 ILI9341。
+ * 黑屏 = 黑底显示温湿度；蓝屏 = 蓝底显示 IMUN/LouYing/249051191048。
+ * FSMC: D0-D15 = PD14/PD15/PD0/PD1/PE7-PE15/PD8-PD10
+ *       RS=PD11(A16) CS=PD7(NE1) RD=PD4(NOE) WR=PD5(NWE) RST=PE1 BL=PD12
+ * 命令地址 0x60000000 (RS=0)，数据地址 0x60020000 (RS=1)。
+ * ========================================================================== */
+#define LCD_RST_H()   (GPIOE->BSRR = LCD_RST_PIN)
+#define LCD_RST_L()   (GPIOE->BRR  = LCD_RST_PIN)
+#define LCD_BL_H()    (GPIOD->BSRR = LCD_BL_PIN)
+#define LCD_BL_L()    (GPIOD->BRR  = LCD_BL_PIN)
+/* 依极性点亮背光：默认低电平点亮(野火指南者屏幕BL低有效) */
+#define LCD_BL_ON()   do { if (g_blPolarity != 0u) { LCD_BL_H(); } else { LCD_BL_L(); } } while (0)
+
+/* RGB565 */
+#define CLR_BLACK   ((uint16_t)0x0000u)
+#define CLR_BLUE    ((uint16_t)0x001Fu)
+#define CLR_WHITE   ((uint16_t)0xFFFFu)
+#define CLR_RED     ((uint16_t)0xF800u)
+#define CLR_GREEN   ((uint16_t)0x07E0u)
+#define CLR_YELLOW  ((uint16_t)0xFFE0u)
+#define CLR_CYAN    ((uint16_t)0x07FFu)   /* 青色：标签/湿度 */
+#define CLR_LBLUE   ((uint16_t)0x05DFu)   /* 浅蓝：进度条底 */
+
+#define LCD_W   240u
+#define LCD_H   320u
+/* 5x7 ASCII 点阵字库 (0x20~0x7E)，每字符 5 字节 */
+static const uint8_t font5x7[95][5] = {
+ {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
+ {0x14,0x7F,0x14,0x7F,0x14},{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},
+ {0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},{0x00,0x1C,0x22,0x41,0x00},
+ {0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
+ {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},
+ {0x20,0x10,0x08,0x04,0x02},{0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},
+ {0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},{0x18,0x14,0x12,0x7F,0x10},
+ {0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+ {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},
+ {0x00,0x56,0x36,0x00,0x00},{0x00,0x08,0x14,0x22,0x41},{0x14,0x14,0x14,0x14,0x14},
+ {0x41,0x22,0x14,0x08,0x00},{0x02,0x01,0x51,0x09,0x06},{0x32,0x49,0x79,0x41,0x3E},
+ {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+ {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},
+ {0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},
+ {0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},
+ {0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+ {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},
+ {0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},
+ {0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
+ {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+ {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},
+ {0x40,0x40,0x40,0x40,0x40},{0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},
+ {0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},{0x38,0x44,0x44,0x48,0x7F},
+ {0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
+ {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},
+ {0x7F,0x10,0x28,0x44,0x00},{0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},
+ {0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},{0x7C,0x14,0x14,0x14,0x08},
+ {0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+ {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},
+ {0x3C,0x40,0x30,0x40,0x3C},{0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},
+ {0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},{0x00,0x00,0x7F,0x00,0x00},
+ {0x00,0x41,0x36,0x08,0x00},{0x08,0x08,0x2A,0x1C,0x08}
+};
+
+/* 32x32 中文字模（黑体），每行 4 字节，共 128 字节/字。
+   索引: 0='娄'  1='颖'  —— 用于 P2 学生信息页姓名大字 */
+static const uint8_t hz32[][128] = {
+  { /* 娄 */
+    0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x01,0x03,0x03,0x00,0x03,0x83,0x07,0x80,
+    0x03,0xC3,0x07,0x00,0x01,0xE3,0x0E,0x00,0x00,0xC3,0x0C,0x00,0x20,0x03,0x00,0x10,
+    0x3F,0xFF,0xFF,0xF0,0x3C,0x1B,0x60,0x70,0x00,0x33,0x30,0x00,0x00,0x63,0x38,0x00,
+    0x01,0xC3,0x1E,0x00,0x07,0x83,0x07,0xF0,0x3F,0x08,0x03,0xF0,0x1C,0x1C,0x00,0x60,
+    0x00,0x1C,0x00,0x00,0x7F,0xFF,0xFF,0xF8,0x7F,0xFF,0xFF,0xF8,0x00,0x70,0x1C,0x00,
+    0x00,0xE0,0x38,0x00,0x00,0xF0,0x30,0x00,0x00,0xFF,0xE0,0x00,0x00,0x0F,0xF0,0x00,
+    0x00,0x07,0xFE,0x00,0x00,0x3F,0x1F,0xC0,0x0F,0xFC,0x03,0xE0,0x3F,0xE0,0x00,0xC0,
+    0x1C,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  },
+  { /* 颖 */
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1C,0x00,0x00,0x00,0x1C,0x10,0x00,0x00,
+    0x1C,0x7B,0xFF,0xF0,0x0D,0xF3,0xDC,0xF0,0x0F,0x80,0x1C,0x00,0x0C,0x00,0x18,0x00,
+    0x0C,0x08,0x18,0x00,0x0F,0xF9,0xFF,0xE0,0x0F,0xF9,0xFF,0xE0,0x00,0x01,0xC0,0x60,
+    0x00,0x01,0xC0,0x60,0x00,0xF9,0xCC,0x60,0x1F,0xF9,0xCC,0x60,0x1F,0xC1,0xCC,0x60,
+    0x01,0xC1,0xCC,0x60,0x01,0xC1,0xCC,0x60,0x3F,0xFD,0xCC,0x60,0x3F,0xFD,0xCC,0x60,
+    0x03,0xC1,0xCC,0x60,0x03,0xD1,0xD8,0x60,0x07,0xF8,0x18,0x00,0x0F,0xDC,0x39,0x00,
+    0x0D,0xCC,0x33,0x80,0x19,0xC0,0x71,0xE0,0x79,0xC1,0xE0,0xF0,0x11,0xC7,0xC0,0x70,
+    0x01,0xC3,0x00,0x20,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  },
+};
+
+
+static void lcd_delay_ms(uint32_t ms)
+{
+    while (ms-- > 0u) { dht_delay_cycles(72000UL); }   /* 72MHz: 1ms=72000周期 */
+}
+
+static void lcd_wr_cmd(uint16_t c) { LCD_CMD  = c; }
+static void lcd_wr_dat(uint16_t d) { LCD_DATA = d; }
+
+/* ILI9341 初始化序列表：[命令, 数据个数, 数据...]，0xFF 结束 */
+static const uint8_t ili9341_seq[] = {
+    0xCF, 3, 0x00,0x83,0x30,
+    0xED, 4, 0x64,0x03,0x12,0x81,
+    0xE8, 3, 0x85,0x01,0x79,
+    0xCB, 5, 0x39,0x2C,0x00,0x34,0x02,
+    0xF7, 1, 0x20,
+    0xEA, 2, 0x00,0x00,
+    0xC0, 1, 0x1D,              /* PWCTR1 */
+    0xC1, 1, 0x12,              /* PWCTR2 */
+    0xC5, 2, 0x33,0x3F,         /* VMCTR1 */
+    0xC7, 1, 0xB5,              /* VMCTR2 */
+    0x36, 1, 0x48,              /* MADCTL: 竖屏 240x320 (MX=1,BGR=1) 与野火官方例程一致 */
+    0x3A, 1, 0x55,              /* COLMOD: 16bit/pixel */
+    0xB1, 2, 0x00,0x1B,         /* FRCTRL1 */
+    0xB6, 4, 0x0A,0x82,0x27,0x00,
+    0xF2, 1, 0x00,              /* 关闭 3Gamma */
+    0x26, 1, 0x01,              /* Gamma set */
+    0xE0, 16, 0x1F,0x1A,0x18,0x0A,0x0F,0x09,0x4B,0x66,0x3F,0x0B,0x1A,0x05,0x06,0x17,0x02,0x00,
+    0xE1, 16, 0x00,0x19,0x1B,0x05,0x10,0x06,0x34,0x66,0x30,0x04,0x12,0x16,0x15,0x2E,0x34,0x1F,
+    0xFF
+};
+
+static void lcd_init(void)
+{
+    uint32_t k = 0UL;
+
+    /* 时钟：GPIOD/GPIOE(APB2) + FSMC(AHB) */
+    RCC->APB2ENR |= GPIOD_EN | GPIOE_EN;
+    RCC_AHBENR   |= FSMC_EN;
+
+    /* GPIOD CRL: PD0,PD1,PD4,PD5,PD7 = 复用推挽50MHz(0xB) */
+    GPIOD->CRL &= ~((0xFUL<<0)|(0xFUL<<4)|(0xFUL<<16)|(0xFUL<<20)|(0xFUL<<28));
+    GPIOD->CRL |=  ((0xBUL<<0)|(0xBUL<<4)|(0xBUL<<16)|(0xBUL<<20)|(0xBUL<<28));
+    /* GPIOD CRH: PD8,PD9,PD10,PD11,PD14,PD15 复用推挽; PD12 推挽输出(背光) */
+    GPIOD->CRH &= ~((0xFUL<<0)|(0xFUL<<4)|(0xFUL<<8)|(0xFUL<<12)|
+                    (0xFUL<<16)|(0xFUL<<24)|(0xFUL<<28));
+    GPIOD->CRH |=  ((0xBUL<<0)|(0xBUL<<4)|(0xBUL<<8)|(0xBUL<<12)|
+                    (0x3UL<<16)|(0xBUL<<24)|(0xBUL<<28));
+
+    /* 【查LCD驱动·步骤2】GPIO 一配好就点亮背光(低电平点亮, 野火官方一致)。
+       提前点亮既排除"卡在 lcd_init 后半段导致背光永远不亮", 也作为执行流程探针。 */
+    LCD_BL_L();
+
+    /* GPIOE CRL: PE1 通用推挽(RST, 与野火官方 GPIO_Mode_Out_PP 一致),
+       PE7 复用推挽(FSMC_D4); PE4/PE6(DHT11) 不动。
+       PE1 若配成 0xB(复用推挽), 引脚由外设驱动, LCD_RST_H/L 的 BSRR/BRR 将失效。 */
+    GPIOE->CRL &= ~((0xFUL<<4)|(0xFUL<<28));
+    GPIOE->CRL |=  ((0x3UL<<4)|(0xBUL<<28));
+    /* GPIOE CRH: PE8-PE15 复用推挽50MHz (FSMC D5-D12) */
+    GPIOE->CRH = 0xBBBBBBBBUL;
+
+    /* FSMC Bank1 NE1: SRAM, 16bit, 写使能, 扩展模式(读写时序独立), 模式A */
+    FSMC_BCR1  = (1UL<<0)|(1UL<<4)|(1UL<<12)|(1UL<<14);
+    FSMC_BTR1  = (0x0FUL<<8)|(0x0FUL<<0);   /* 读: DATAST=15 ADDSET=15 */
+    FSMC_BWTR1 = (0x0FUL<<8)|(0x0FUL<<0);   /* 写: DATAST=15 ADDSET=15 */
+
+    /* 硬件复位 */
+    LCD_RST_H(); lcd_delay_ms(5u);
+    LCD_RST_L(); lcd_delay_ms(20u);
+    LCD_RST_H(); lcd_delay_ms(120u);
+
+    /* 关键①：ILI9341 上电默认处于睡眠模式(SLEEP IN)，必须先发 0x11 退出睡眠，
+       再延时 120ms 等内部稳压/振荡稳定，然后才能配置寄存器、开显示。
+       顺序按数据手册：复位 -> SLEEP OUT -> 配置 -> DISPLAY ON。
+       缺这一步会导致背光亮但整屏纯白、GRAM 刷不进任何内容。 */
+    lcd_wr_cmd(0x11u);          /* SLEEP OUT: 退出睡眠模式 */
+    lcd_delay_ms(120u);
+
+    /* 下发初始化序列 */
+    while (ili9341_seq[k] != 0xFFu) {
+        uint8_t cmd = ili9341_seq[k++];
+        uint8_t n   = ili9341_seq[k++];
+        lcd_wr_cmd((uint16_t)cmd);
+        while (n-- > 0u) { lcd_wr_dat((uint16_t)ili9341_seq[k++]); }
+    }
+    lcd_delay_ms(20u);
+    /* 【修黄屏】ILI9341 一旦处于显示反相(INVON 0x21)，写进 GRAM 的 0x001F(蓝)
+       会被按位取反成 0xFFE0 输出，整屏就变成纯黄——这正是现在看到的现象。
+       显式关闭反相 + 回到正常显示模式，保证颜色按写入值原样输出。 */
+    lcd_wr_cmd(0x20u);          /* DISPLAY INVERSION OFF */
+    lcd_wr_cmd(0x13u);          /* NORMAL DISPLAY MODE ON */
+    lcd_delay_ms(10u);
+    lcd_wr_cmd(0x29u);          /* DISPLAY ON */
+    LCD_BL_ON();                /* 背光点亮(按极性) */
+}
+
+static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    lcd_wr_cmd(0x2Au);
+    lcd_wr_dat((uint16_t)(x0 >> 8)); lcd_wr_dat((uint16_t)(x0 & 0xFFu));
+    lcd_wr_dat((uint16_t)(x1 >> 8)); lcd_wr_dat((uint16_t)(x1 & 0xFFu));
+    lcd_wr_cmd(0x2Bu);
+    lcd_wr_dat((uint16_t)(y0 >> 8)); lcd_wr_dat((uint16_t)(y0 & 0xFFu));
+    lcd_wr_dat((uint16_t)(y1 >> 8)); lcd_wr_dat((uint16_t)(y1 & 0xFFu));
+    lcd_wr_cmd(0x2Cu);          /* 写 GRAM */
+}
+
+static void lcd_fill_rect(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, uint16_t color)
+{
+    uint32_t n = (uint32_t)(x1 - x0 + 1u) * (uint32_t)(y1 - y0 + 1u);
+    lcd_set_window(x0, y0, x1, y1);
+    while (n-- > 0UL) { LCD_DATA = LCD_PIX(color); }
+}
+
+static uint16_t g_lcdBg = CLR_BLACK;   /* 当前背景色：字符绘制时用它填背景 */
+
+static void lcd_clear(uint16_t color)
+{
+    g_lcdBg = color;
+    lcd_fill_rect(0u, 0u, (uint16_t)(LCD_W-1u), (uint16_t)(LCD_H-1u), color);
+}
+
+/* 单字符：5x7 点阵按 scale 倍放大。
+ * 关键改进：一次 set_window 覆盖整个字符区域后连续写 GRAM。
+ * 旧实现每个亮点都 set_window 一次，大字时上万次命令交互，极慢且易失败。 */
+static void lcd_draw_char(uint16_t x, uint16_t y, char ch, uint16_t fg, uint8_t scale)
+{
+    uint8_t c, i, j, k, m;
+    uint8_t rowbits;
+    uint16_t px, py, color;
+    if ((uint8_t)ch < 0x20u || (uint8_t)ch > 0x7Eu) { ch = ' '; }
+    c = (uint8_t)((uint8_t)ch - 0x20u);
+    px = (uint16_t)(x + 5u*scale - 1u);
+    py = (uint16_t)(y + 7u*scale - 1u);
+    if (px >= LCD_W || py >= LCD_H) { return; }
+    lcd_set_window(x, y, px, py);              /* 一次设置整个字符窗口 */
+    for (j=0u; j<7u; j++) {                    /* 逐行 */
+        rowbits = 0u;
+        for (i=0u; i<5u; i++) {                /* 字库按列存：取第i列在第j行的位 */
+            if ((font5x7[c][i] & (uint8_t)(1u<<j)) != 0u) { rowbits |= (uint8_t)(1u<<i); }
+        }
+        for (m=0u; m<scale; m++) {             /* 行方向放大 */
+            for (i=0u; i<5u; i++) {
+                color = ((rowbits & (uint8_t)(1u<<i)) != 0u) ? fg : g_lcdBg;
+                for (k=0u; k<scale; k++) { LCD_DATA = LCD_PIX(color); }   /* 列方向放大 */
+            }
+        }
+    }
+}
+
+static void lcd_show_string(uint16_t x, uint16_t y, const char *str, uint16_t fg, uint8_t scale)
+{
+    uint16_t cx = x;
+    while (*str != '\0') {
+        if ((uint32_t)cx + 6u*scale > LCD_W) { break; }
+        lcd_draw_char(cx, y, *str, fg, scale);
+        cx = (uint16_t)(cx + 6u*scale);
+        str++;
+    }
+}
+
+/* 绘制一个 32x32 汉字（idx: 0=娄 1=颖），一次设窗口连续写 GRAM */
+static void lcd_draw_hz(uint16_t x, uint16_t y, uint8_t idx, uint16_t fg)
+{
+    uint8_t row, byte, colbits;
+    uint16_t col;
+    if (idx > 1u) { return; }
+    if ((uint32_t)x + 32u > LCD_W || (uint32_t)y + 32u > LCD_H) { return; }
+    lcd_set_window(x, y, (uint16_t)(x+31u), (uint16_t)(y+31u));
+    for (row=0u; row<32u; row++) {
+        for (col=0u; col<4u; col++) {
+            byte = hz32[idx][row*4u + col];
+            for (colbits=0u; colbits<8u; colbits++) {
+                LCD_DATA = LCD_PIX(((byte & (uint8_t)(1u<<(7u-colbits)))!=0u) ? fg : g_lcdBg);
+            }
+        }
+    }
+}
+
+/* 字符串居中显示：按字符数估算宽度 */
+static void lcd_show_string_center(uint16_t y, const char *str, uint16_t fg, uint8_t scale)
+{
+    uint16_t len=0u, w;
+    const char *p = str;
+    while (*p != '\0') { len++; p++; }
+    w = (uint16_t)(len * 6u * scale);
+    if (w >= LCD_W) { w = LCD_W - 1u; }
+    lcd_show_string((uint16_t)((LCD_W - w)/2u), y, str, fg, scale);
+}
+
+static uint8_t fmt_u8(char *out, uint8_t v)
+{
+    uint8_t n=0u, t=0u;
+    uint16_t x = (uint16_t)v;
+    while (x >= 10u) { x -= 10u; t++; }
+    if (t > 0u) { out[n++] = (char)('0' + t); }
+    out[n++] = (char)('0' + x);
+    return n;
+}
+static uint8_t ones_u8(uint8_t v)
+{
+    while (v >= 10u) { v = (uint8_t)(v - 10u); }
+    return v;
+}
+static void oled_line_value(char *out, const char *label, uint8_t iv, uint8_t dv, const char *unit)
+{
+    uint8_t k=0u;
+    while (*label != '\0') { out[k++] = *label++; }
+    k = (uint8_t)(k + fmt_u8(&out[k], iv));
+    out[k++] = '.';
+    out[k++] = (char)('0' + ones_u8(dv));
+    while (*unit != '\0') { out[k++] = *unit++; }
+    out[k] = '\0';
+}
 /* 设置某个 IRQ 的抢占优先级（4 位，高 4 位有效）；必须 >=5 才能在 ISR 调 FreeRTOS API */
 static void nvic_set_priority(uint32_t irqn, uint32_t prio)
 {
@@ -519,6 +850,7 @@ static void Task_CMD(void *arg)
                 case '3': g_beeperOn=1u; break;
                 case '4': g_beeperOn=0u; break;
                 case '0': g_ledRun=0u; g_beeperOn=0u; set_rgb(0u,0u,0u); break;
+                case '5': g_blPolarity = (g_blPolarity==0u)?1u:0u; LCD_BL_ON(); break;  /* 背光极性反转(保险) */
                 default: break;
             }
         }
@@ -534,14 +866,15 @@ static void Task_KEY(void *arg)
         if (xQueueReceive(g_qKey, &ev, portMAX_DELAY) == pdTRUE) {
             vTaskDelay(pdMS_TO_TICKS(20));
             if (ev == 1u) {
+                /* K1 = 蜂鸣器开关（原 K2 功能移过来） */
                 if ((GPIOA->IDR & KEY1_PIN)!=0UL) {
-                    if (g_ledRun!=0u) { g_ledRun=0u; set_rgb(0u,0u,0u); }
-                    else              { g_ledRun=1u; g_ledIdx=(uint8_t)(RAINBOW_COLORS-1u); }
+                    g_beeperOn = (g_beeperOn!=0u) ? 0u : 1u;
                 }
                 EXTI->PR=EXTI0_LINE; EXTI->IMR|=EXTI0_LINE;
             } else if (ev == 2u) {
+                /* K2 = 切换 P1/P2 页面 */
                 if ((GPIOC->IDR & KEY2_PIN)!=0UL) {
-                    g_beeperOn = (g_beeperOn!=0u) ? 0u : 1u;
+                    g_oledMode = (g_oledMode==0u) ? 1u : 0u;
                 }
                 EXTI->PR=EXTI13_LINE; EXTI->IMR|=EXTI13_LINE;
             }
@@ -563,7 +896,187 @@ static void Task_DHT11(void *arg)
     }
 }
 
-/* ================= 主任务 App_Task：创建并管理 5 个子任务 ================= */
+
+/* ============ 【验证步骤5】XPT2046 电阻触摸（软件模拟 SPI，全部写在 main.c） ============
+ * 野火指南者官方引脚：PENIRQ=PE4(低=按下), CS=PD13, CLK=PE0, MOSI=PE2, MISO=PE3
+ * 插入位置：main.c 约 890 行，Task_DHT11 之后、lcd_hline 之前。
+ * 本步只做"点屏幕任意位置切页"，不做坐标校准/蓝条热区，避免校准误差点不中。 */
+#define TP_CS_H()     (GPIOD->BSRR = (1UL<<13))
+#define TP_CS_L()     (GPIOD->BRR  = (1UL<<13))
+#define TP_CLK_H()    (GPIOE->BSRR = (1UL<<0))
+#define TP_CLK_L()    (GPIOE->BRR  = (1UL<<0))
+#define TP_MOSI_H()   (GPIOE->BSRR = (1UL<<2))
+#define TP_MOSI_L()   (GPIOE->BRR  = (1UL<<2))
+#define TP_MISO       ((GPIOE->IDR & (1UL<<3)) != 0UL)
+#define TP_PRESSED()  ((GPIOE->IDR & (1UL<<4)) == 0UL)
+
+static void tp_spi_delay(void)
+{
+    volatile uint32_t i;
+    for (i=0UL; i<8UL; i++) { }
+}
+
+static uint8_t tp_spi_rw(uint8_t tx)
+{
+    uint8_t i, rx=0u;
+    for (i=0u; i<8u; i++) {
+        TP_CLK_L();
+        if ((tx & 0x80u)!=0u) { TP_MOSI_H(); } else { TP_MOSI_L(); }
+        tx = (uint8_t)(tx<<1);
+        tp_spi_delay();
+        TP_CLK_H();
+        rx = (uint8_t)((rx<<1) | (TP_MISO ? 1u : 0u));
+        tp_spi_delay();
+    }
+    TP_CLK_L();
+    return rx;
+}
+
+static uint16_t tp_read_adc(uint8_t cmd)
+{
+    uint8_t hi, lo;
+    uint16_t v;
+    TP_CS_L();
+    (void)tp_spi_rw(cmd);
+    hi = tp_spi_rw(0x00u);
+    lo = tp_spi_rw(0x00u);
+    TP_CS_H();
+    v = (uint16_t)(((uint16_t)hi<<8) | (uint16_t)lo);
+    return (uint16_t)(v >> 3);          /* 12bit 有效值 */
+}
+
+static void touch_init(void)
+{
+    /* 【验证步骤7】只把 PE4(PENIRQ) 配成上拉输入，其余触摸脚保持复位默认输入。
+       不再碰 PD13/PE0/PE2/PE3，排除对 FSMC/背光的任何 GPIO 干扰。 */
+    GPIOE->CRL &= ~(0xFUL<<16);
+    GPIOE->CRL |=  (0x8UL<<16);
+    GPIOE->BSRR = (1UL<<4);            /* PE4 上拉 */
+}
+
+/* 返回 1 = 检测到一次按下（靠 PENIRQ 硬件信号，不依赖坐标/校准/ADC），并等松手防连切 */
+static uint8_t touch_tap(void)
+{
+    uint32_t guard;
+    if (!TP_PRESSED()) { return 0u; }
+    guard=0UL;
+    while (TP_PRESSED() && guard<200000UL) { guard++; }
+    return 1u;
+}
+
+
+/* 画一条水平分隔线 */
+static void lcd_hline(uint16_t y, uint16_t color)
+{
+    lcd_fill_rect(0u, y, (uint16_t)(LCD_W-1u), (uint16_t)(y+1u), color);
+}
+
+/* 画进度条：外框浅蓝底 + 内部深蓝滑块（仿参考图） */
+static void lcd_progress(uint16_t y, uint8_t percent)
+{
+    uint16_t fill;
+    lcd_fill_rect(20u, y, 220u, (uint16_t)(y+22u), CLR_LBLUE);
+    if (percent > 100u) { percent = 100u; }
+    fill = (uint16_t)((200u * percent) / 100u);
+    if (fill > 0u) { lcd_fill_rect(20u, y, (uint16_t)(20u+fill), (uint16_t)(y+22u), CLR_BLUE); }
+}
+
+/* P1 页 —— 温湿度监测（竖屏 240x320，仿参考图布局） */
+static void lcd_show_page1(void)
+{
+    char line[40];
+    uint32_t secs = xTaskGetTickCount() / 1000UL;
+    lcd_clear(CLR_BLUE);
+    lcd_show_string_center(6u,  "TEMP & HUMIDITY", CLR_WHITE, 2u);
+    lcd_show_string(206u, 6u, "P1", CLR_WHITE, 2u);
+    lcd_hline(26u, CLR_CYAN);
+    lcd_show_string(10u, 34u, "DHT11", CLR_GREEN, 2u);
+    lcd_show_string(70u, 34u, "ONLINE", CLR_GREEN, 2u);
+
+    lcd_show_string(12u, 62u, "TEMPERATURE", CLR_CYAN, 2u);
+    if (g_dhtValid != 0u) {
+        oled_line_value(line, "", g_tempInt, g_tempDec, " C");
+        lcd_show_string_center(84u, line, CLR_YELLOW, 5u);
+    } else {
+        lcd_show_string_center(84u, "--.- C", CLR_YELLOW, 5u);
+    }
+    lcd_hline(126u, CLR_CYAN);
+
+    lcd_show_string(12u, 136u, "HUMIDITY", CLR_CYAN, 2u);
+    if (g_dhtValid != 0u) {
+        oled_line_value(line, "", g_humiInt, g_humiDec, " %RH");
+        lcd_show_string_center(158u, line, CLR_WHITE, 5u);
+    } else {
+        lcd_show_string_center(158u, "--.-%RH", CLR_WHITE, 5u);
+    }
+    lcd_hline(200u, CLR_CYAN);
+
+    lcd_show_string(12u, 210u, "RUN TIME(s)", CLR_CYAN, 2u);
+    {
+        uint8_t n=0u; char buf[8];
+        if (secs>=100u) { buf[n++]=(char)('0'+(secs/100u)%10u); }
+        if (secs>=10u)  { buf[n++]=(char)('0'+(secs/10u)%10u); }
+        buf[n++]=(char)('0'+secs%10u); buf[n]='\0';
+        lcd_show_string(160u, 210u, buf, CLR_WHITE, 2u);
+    }
+    lcd_progress(240u, 60u);
+    lcd_show_string_center(280u, "K1:BEEP  K2:PAGE", CLR_WHITE, 2u);
+}
+
+/* P2 页 —— 学生信息（竖屏 240x320，仿参考图布局） */
+static void lcd_show_page2(void)
+{
+    lcd_clear(CLR_BLUE);
+    lcd_show_string_center(6u, "STUDENT INFO", CLR_WHITE, 2u);
+    lcd_show_string(206u, 6u, "P2", CLR_WHITE, 2u);
+    lcd_hline(26u, CLR_CYAN);
+
+    /* 中文姓名“娄颖” 32x32 黄色，居中 */
+    lcd_draw_hz((uint16_t)((LCD_W-64u)/2u), 40u, 0u, CLR_YELLOW);
+    lcd_draw_hz((uint16_t)((LCD_W-64u)/2u + 32u), 40u, 1u, CLR_YELLOW);
+    lcd_show_string_center(78u, " LouYing ", CLR_CYAN, 3u);
+    lcd_hline(110u, CLR_CYAN);
+
+    lcd_show_string(12u, 120u, "STUDENT ID", CLR_CYAN, 2u);
+    lcd_show_string_center(142u, "249051191048", CLR_WHITE, 3u);
+    lcd_hline(170u, CLR_CYAN);
+
+    lcd_show_string(12u, 180u, "IMUN", CLR_YELLOW, 3u);
+    lcd_show_string(12u, 210u, "MAJOR", CLR_CYAN, 2u);
+    lcd_show_string(12u, 228u, "APPLIED PHYSICS", CLR_WHITE, 2u);
+
+    lcd_progress(258u, 100u);
+    lcd_show_string_center(288u, "K1:BEEP  K2:PAGE", CLR_WHITE, 2u);
+}
+
+/* 【验证步骤3】上电自检：改为调用完整 P2 学生信息页，
+ * 用于确认中文字模/居中/分隔线/进度条等完整绘制链路都能刷出。
+ * 位置：main.c 约 974-979 行；main() 中 lcd_init() 之后立即调用本函数。 */
+static void lcd_show_blue_page(void)
+{
+    lcd_show_page2();
+}
+
+/* 子任务6：TFT LCD —— 【验证步骤10】触屏换页：点屏任意处切 P1/P2，K2 同样可切页。
+ * 位置：main.c 约 1052 行。只用 PENIRQ 边沿触发(未按->按下)才换页，300ms 轮询防连切。
+ * 两页都保留：0=P1 温湿度页, 1=P2 学生信息页。 */
+static void Task_OLED(void *arg)
+{
+    uint8_t tp_prev = 0u;
+    (void)arg;
+    for (;;) {
+        uint8_t tp_now = TP_PRESSED() ? 1u : 0u;
+        if (tp_now && !tp_prev && touch_tap()) {
+            g_oledMode = (g_oledMode == 0u) ? 1u : 0u;
+        }
+        tp_prev = tp_now;
+        if (g_oledMode == 0u) { lcd_show_page1(); }
+        else                  { lcd_show_page2(); }
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+}
+
+/* ================= 主任务 App_Task：创建并管理 6 个子任务 ================= */
 static void App_Task(void *arg)
 {
     (void)arg;
@@ -580,6 +1093,7 @@ static void App_Task(void *arg)
     xTaskCreate(Task_KEY,    "KEY",    128, NULL, 3, &g_hKEY);
     xTaskCreate(Task_CMD,    "CMD",    128, NULL, 4, &g_hCMD);
     xTaskCreate(Task_DHT11,  "DHT",    256, NULL, 2, &g_hDHT);
+    xTaskCreate(Task_OLED,    "OLED",   512, NULL, 2, &g_hOLED);
 
     /* 管理循环：主任务常驻，周期性打印 READY；子任务由调度器独立运行。
        需要时可在此用保存的句柄做 vTaskSuspend/vTaskResume/vTaskDelete。 */
@@ -610,6 +1124,12 @@ int main(void)
     exti_key_init();
     usart1_init();
     dwt_init();
+    lcd_init();                        /* 初始化 ILI9341 TFT LCD (FSMC) */
+    g_oledMode=1u; g_dhtValid=0u;      /* 上电默认 P2 学生信息页(姓名/学号/IMUN)，按 K2 切到 P1 温湿度 */
+    /* 上电自检：不等 RTOS 任务，立即画一次蓝屏三行字。
+       若这样仍白屏，则问题在 LCD 驱动/硬件；若能看到，则任务调度正常。 */
+    lcd_show_blue_page();
+    g_blPolarity=0u;                   /* 背光默认低电平点亮 */
 
     g_ledRun=0u; g_ledIdx=(uint8_t)(RAINBOW_COLORS-1u); g_beeperOn=0u; g_echoStarted=0u;
     set_rgb(0u,0u,0u);
@@ -618,6 +1138,9 @@ int main(void)
     g_dhtSel=0u; g_dhtShownSel=0xFFu;
     dht_select(0u); GPIOE->BSRR=g_dhtMask; GPIOE->CRL &= ~((uint32_t)0xFUL<<g_dhtShift); GPIOE->CRL |= ((uint32_t)0x8UL<<g_dhtShift);
     dht_select(1u); GPIOE->BSRR=g_dhtMask; GPIOE->CRL &= ~((uint32_t)0xFUL<<g_dhtShift); GPIOE->CRL |= ((uint32_t)0x8UL<<g_dhtShift);
+
+    /* 【验证步骤5】触摸初始化放在 DHT11 引脚探测之后，确保 PE4(PENIRQ) 最终配成上拉输入 */
+    touch_init();
 
     /* 仅创建一个主任务；5 个子任务由主任务创建 */
     xTaskCreate(App_Task, "APP", 256, NULL, 5, NULL);
